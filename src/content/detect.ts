@@ -38,10 +38,23 @@ function isElementVisible(el: HTMLElement | null): boolean {
   return rect.width > 0 && rect.height > 0;
 }
 
-function isLikelyImageUrl(url: string): boolean {
+function isLikelyNonVideoUrl(url: string): boolean {
+  if (url === 'about:blank' || url === '#') return true;
   if (url.startsWith('data:image/')) return true;
-  if (url.startsWith('blob:') || url.includes('/stream/') || url.includes('/hls/') || url.includes('/progressive/')) {
+  if (url.startsWith('blob:') || url.includes('/stream/') || url.includes('/hls/') || url.includes('/hls_stream/') || url.includes('/hls_quality_file/') || url.includes('/progressive/')) {
     return false;
+  }
+  try {
+    const pageUrl = new URL(window.location.href);
+    const parsed = new URL(url, pageUrl);
+    if (
+      parsed.origin === pageUrl.origin &&
+      parsed.pathname === pageUrl.pathname
+    ) {
+      return true;
+    }
+  } catch {
+    return true;
   }
   return IMAGE_EXT_RE.test(url);
 }
@@ -363,11 +376,98 @@ function getBestVideoUrl(video: HTMLVideoElement): string | null {
   for (const raw of candidates) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
-    if (isLikelyImageUrl(trimmed)) continue;
+    if (isLikelyNonVideoUrl(trimmed)) continue;
     return trimmed;
   }
 
   return null;
+}
+
+export function isTargetLoadingMedia(target: VideoTarget): boolean {
+  const el = target.keyElement;
+  if (!el.isConnected) return false;
+  const loader = el.querySelector<HTMLElement>('.preloader-container, .media-loading, .message-transfer-progress');
+  if (loader && isElementVisible(loader)) return true;
+  const videoEl =
+    target.variant === 'viewer'
+      ? target.platform === 'web-k'
+        ? findActiveViewerVideoWebK(el)
+        : el.querySelector<HTMLVideoElement>('.MediaViewerSlide--active .VideoPlayer video')
+      : el.querySelector<HTMLVideoElement>('video');
+  return Boolean(videoEl && videoEl.readyState < 1 && getBestVideoUrl(videoEl));
+}
+
+export function getVideoDiagnostics(target: VideoTarget): {
+  hasVideoElement: boolean;
+  readyState: number | null;
+  hasLoadingIndicator: boolean;
+} {
+  const el = target.keyElement;
+  const videoEl =
+    target.variant === 'viewer'
+      ? target.platform === 'web-k'
+        ? findActiveViewerVideoWebK(el)
+        : el.querySelector<HTMLVideoElement>('.MediaViewerSlide--active .VideoPlayer video')
+      : el.querySelector<HTMLVideoElement>('video');
+  const loader = el.querySelector<HTMLElement>('.preloader-container, .media-loading, .message-transfer-progress');
+  return {
+    hasVideoElement: Boolean(videoEl),
+    readyState: videoEl ? videoEl.readyState : null,
+    hasLoadingIndicator: Boolean(loader && isElementVisible(loader)),
+  };
+}
+
+/**
+ * Briefly waits for a video element/source to populate when Telegram is already loading playback
+ * (or up to timeoutMs when waitEvenIfIdle is true in Force Download mode).
+ * Never alters Telegram's UI or clicks anything on the user's behalf.
+ */
+export function waitForVideoSource(
+  target: VideoTarget,
+  timeoutMs = 6000,
+  waitEvenIfIdle = false,
+): Promise<ResolvedVideoSource | null> {
+  const immediate = resolveVideoSource(target);
+  if (immediate) return Promise.resolve(immediate);
+  if (!target.keyElement.isConnected) {
+    return Promise.resolve(null);
+  }
+  if (!waitEvenIfIdle && !isTargetLoadingMedia(target)) {
+    return Promise.resolve(null);
+  }
+
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (source: ResolvedVideoSource | null) => {
+      if (done) return;
+      done = true;
+      observer.disconnect();
+      window.clearTimeout(timer);
+      resolve(source);
+    };
+
+    const observer = new MutationObserver(() => {
+      if (!target.keyElement.isConnected) {
+        finish(null);
+        return;
+      }
+      if (inspectTargetProtection(target).state === 'protected') {
+        finish(null);
+        return;
+      }
+      const next = resolveVideoSource(target);
+      if (next) finish(next);
+    });
+
+    observer.observe(target.keyElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['src'],
+    });
+
+    const timer = window.setTimeout(() => finish(resolveVideoSource(target)), timeoutMs);
+  });
 }
 
 function extractFilenameHintFromDom(el: HTMLElement): string | undefined {

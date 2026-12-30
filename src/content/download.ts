@@ -10,9 +10,18 @@ const STREAM_TO_DISK_THRESHOLD = 100 * 1024 * 1024; // 100 MB
 const MAX_IN_MEMORY_FALLBACK = 1.5 * 1024 * 1024 * 1024; // 1.5 GB
 const REQUEST_CHUNK_SIZE = 1024 * 1024; // 1 MB (Web A/K SWs cap or align cleanly)
 const MAX_PART_ATTEMPTS = 3;
+const MAX_FORCE_PART_ATTEMPTS = 5;
 const BRIDGE_ACK_TIMEOUT_MS = 1_500;
 const BRIDGE_RESPONSE_TIMEOUT_MS = 65_000;
 const OBJECT_URL_REVOKE_DELAY_MS = 60_000;
+
+export type DownloadMode = 'normal' | 'force';
+
+export type DownloadOptions = {
+  mode?: DownloadMode;
+  /** Optional callback to re-read the video element if the initial URL fails or becomes stale. */
+  reResolveSource?: () => ResolvedVideoSource | null;
+};
 
 type BridgeFetchResult = {
   status: number;
@@ -361,10 +370,11 @@ async function fetchChunkWithRetry(
   url: string,
   start: number,
   end: number,
+  maxAttempts = MAX_PART_ATTEMPTS,
 ): Promise<ChunkResult> {
   let lastError: unknown;
 
-  for (let attempt = 1; attempt <= MAX_PART_ATTEMPTS; attempt += 1) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       const response = await pageFetch(url, 'arrayBuffer', `bytes=${start}-${end}`);
 
@@ -432,7 +442,7 @@ async function fetchChunkWithRetry(
       ) {
         throw err;
       }
-      if (attempt < MAX_PART_ATTEMPTS) {
+      if (attempt < maxAttempts) {
         await sleep(750 * attempt);
       }
     }
@@ -443,49 +453,103 @@ async function fetchChunkWithRetry(
     : new DownloadError('Network error while fetching video data', 'network-auth');
 }
 
-async function resolveHlsBestStream(
-  playlistUrl: string,
-): Promise<{ url: string; size?: number; mimeType?: string }> {
-  const masterResp = await pageFetch(playlistUrl, 'text');
-  if (masterResp.status < 200 || masterResp.status >= 300) {
-    throw errorForHttpStatus(masterResp.status, masterResp.hasSwController);
+async function fetchFullVideoFallback(
+  url: string,
+  source: ResolvedVideoSource,
+  onProgress: (progress: DownloadProgress) => void,
+): Promise<DownloadOutcome> {
+  console.info('[TGVD] Force Download: trying single non-Range GET fallback');
+  const response = await pageFetch(url, 'arrayBuffer');
+  if (response.status < 200 || response.status >= 300) {
+    throw errorForHttpStatus(response.status, response.hasSwController);
   }
-  const masterText = typeof masterResp.body === 'string' ? masterResp.body : '';
-  const lines = masterText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (isDisallowedContentType(response.contentType)) {
+    throw new DownloadError('Received a non-video response instead of video', 'unsupported-format');
+  }
+  const buffer = response.body instanceof ArrayBuffer ? response.body : new ArrayBuffer(0);
+  if (buffer.byteLength === 0) {
+    throw new DownloadError('Video source returned empty data', 'source-unavailable');
+  }
+  const mimeType = response.contentType?.split(';')[0].trim() || source.mimeHint || 'video/mp4';
+  const filename = sanitizeFilename(
+    source.filenameHint ?? parseContentDispositionFilename(response.contentDisposition ?? null),
+    mimeType,
+    url,
+  );
+  onProgress({ loaded: buffer.byteLength, total: buffer.byteLength });
+  const blob = new Blob([buffer], { type: mimeType });
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    await triggerChromeDownload(objectUrl, filename);
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), OBJECT_URL_REVOKE_DELAY_MS);
+  }
+  return 'downloaded';
+}
 
-  let bestBandwidth = -1;
-  let bestVariant: string | null = null;
+async function fetchTextWithRetry(
+  url: string,
+  maxAttempts = MAX_PART_ATTEMPTS,
+): Promise<BridgeFetchResult> {
+  let lastError: unknown;
 
-  const hlsIdx = playlistUrl.indexOf('/hls/');
-  const appBase = hlsIdx >= 0 ? playlistUrl.slice(0, hlsIdx + 1) : playlistUrl;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    if (!lines[i].startsWith('#EXT-X-STREAM-INF:')) continue;
-    const bwMatch = /BANDWIDTH=(\d+)/.exec(lines[i]);
-    const bandwidth = bwMatch ? Number(bwMatch[1]) : 0;
-    const nextUrl = lines[i + 1];
-    if (nextUrl && !nextUrl.startsWith('#') && bandwidth >= bestBandwidth) {
-      bestBandwidth = bandwidth;
-      bestVariant = new URL(nextUrl, appBase).toString();
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const resp = await pageFetch(url, 'text');
+      if (resp.status < 200 || resp.status >= 300) {
+        console.warn('[TGVD] Non-OK playlist response:', {
+          status: resp.status,
+          contentType: resp.contentType,
+          hasSwController: resp.hasSwController,
+        });
+        throw errorForHttpStatus(resp.status, resp.hasSwController);
+      }
+      return resp;
+    } catch (err) {
+      lastError = err;
+      if (
+        err instanceof DownloadError &&
+        (err.code === 'source-unavailable' ||
+          err.message.includes('Reload Telegram Web') ||
+          err.message.includes('Media worker missed') ||
+          err.message.includes('Authentication or access error'))
+      ) {
+        throw err;
+      }
+      if (attempt < maxAttempts) {
+        await sleep(600 * attempt);
+      }
     }
   }
 
-  if (!bestVariant) {
-    throw new DownloadError('Adaptive stream — use viewer download', 'unsupported-format');
-  }
+  throw lastError instanceof DownloadError
+    ? lastError
+    : new DownloadError('Network error while loading stream playlist', 'network-auth');
+}
 
-  const qualityResp = await pageFetch(bestVariant, 'text');
-  if (qualityResp.status < 200 || qualityResp.status >= 300) {
-    throw errorForHttpStatus(qualityResp.status, qualityResp.hasSwController);
-  }
+async function resolveHlsStreamFromQualityUrl(
+  qualityUrl: string,
+  appBase: string,
+  maxAttempts: number,
+  variantCount?: number,
+  bestBandwidth?: number,
+): Promise<{ url: string; size?: number; mimeType?: string }> {
+  const qualityResp = await fetchTextWithRetry(qualityUrl, maxAttempts);
   const qualityText = typeof qualityResp.body === 'string' ? qualityResp.body : '';
 
   // Web K replaces mtproto:<docId> with <origin>/hls_stream/<encodedJSON>; ensure it stays inside the SW scope (e.g. /k/)
   const absMatch = /https?:\/\/[^\s"'#]+\/hls_stream\/[^\s"'#]+/.exec(qualityText);
   const relMatch = !absMatch ? /(?:^|["'\s])(hls_stream\/[^\s"'#]+)/.exec(qualityText) : null;
   let streamUrl = absMatch?.[0] ?? (relMatch ? new URL(relMatch[1], appBase).toString() : null);
+
+  console.info('[TGVD] Resolved HLS quality playlist:', {
+    variantCount: variantCount ?? null,
+    bestBandwidth: bestBandwidth ?? null,
+    hasStreamUrl: Boolean(streamUrl),
+  });
+
   if (!streamUrl) {
-    throw new DownloadError('Adaptive stream — use viewer download', 'unsupported-format');
+    throw new DownloadError('Adaptive HLS stream has no direct file URL — use viewer download', 'unsupported-format');
   }
 
   try {
@@ -501,6 +565,7 @@ async function resolveHlsBestStream(
   } catch {
     // Keep original streamUrl
   }
+
   let size: number | undefined;
   let mimeType: string | undefined;
 
@@ -519,6 +584,43 @@ async function resolveHlsBestStream(
   }
 
   return { url: streamUrl, size, mimeType };
+}
+
+async function resolveHlsBestStream(
+  playlistUrl: string,
+  maxAttempts: number,
+): Promise<{ url: string; size?: number; mimeType?: string }> {
+  const masterResp = await fetchTextWithRetry(playlistUrl, maxAttempts);
+  const masterText = typeof masterResp.body === 'string' ? masterResp.body : '';
+  const lines = masterText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+
+  let bestBandwidth = -1;
+  let bestVariant: string | null = null;
+  let variantCount = 0;
+
+  const hlsIdx = playlistUrl.indexOf('/hls/');
+  const appBase = hlsIdx >= 0 ? playlistUrl.slice(0, hlsIdx + 1) : playlistUrl;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!lines[i].startsWith('#EXT-X-STREAM-INF:')) continue;
+    const bwMatch = /BANDWIDTH=(\d+)/.exec(lines[i]);
+    const bandwidth = bwMatch ? Number(bwMatch[1]) : 0;
+    const nextUrl = lines[i + 1];
+    if (nextUrl && !nextUrl.startsWith('#')) {
+      variantCount += 1;
+      if (bandwidth >= bestBandwidth) {
+        bestBandwidth = bandwidth;
+        bestVariant = new URL(nextUrl, appBase).toString();
+      }
+    }
+  }
+
+  if (!bestVariant) {
+    console.warn('[TGVD] HLS master playlist contained no variants');
+    throw new DownloadError('Adaptive stream — use viewer download', 'unsupported-format');
+  }
+
+  return resolveHlsStreamFromQualityUrl(bestVariant, appBase, maxAttempts, variantCount, bestBandwidth);
 }
 
 function triggerAnchorDownload(url: string, filename: string): void {
@@ -584,6 +686,7 @@ async function streamRangeToDisk(
   handle: SaveFilePickerHandle,
   firstChunk: ChunkResult | null,
   knownTotal: number | undefined,
+  maxAttempts: number,
   onProgress: (progress: DownloadProgress) => void,
 ): Promise<void> {
   const writable = await handle.createWritable();
@@ -608,7 +711,10 @@ async function streamRangeToDisk(
         ? Math.min(offset + REQUEST_CHUNK_SIZE - 1, total - 1)
         : offset + REQUEST_CHUNK_SIZE - 1;
 
-      const chunk = await fetchChunkWithRetry(url, offset, end);
+      const chunk = await fetchChunkWithRetry(url, offset, end, maxAttempts);
+      if (total !== undefined && chunk.totalSize !== undefined && chunk.totalSize !== total) {
+        throw new DownloadError('Video size changed during download — try again', 'network-auth');
+      }
       total = chunk.totalSize ?? total;
 
       await writable.write(chunk.bytes as Uint8Array<ArrayBuffer>);
@@ -633,6 +739,7 @@ async function downloadRangeToBlob(
   knownTotal: number | undefined,
   filename: string,
   mimeType: string,
+  maxAttempts: number,
   onProgress: (progress: DownloadProgress) => void,
 ): Promise<void> {
   const total = firstChunk.totalSize ?? knownTotal;
@@ -652,7 +759,10 @@ async function downloadRangeToBlob(
         ? Math.min(offset + REQUEST_CHUNK_SIZE - 1, currentTotal - 1)
         : offset + REQUEST_CHUNK_SIZE - 1;
 
-      const chunk = await fetchChunkWithRetry(url, offset, end);
+      const chunk = await fetchChunkWithRetry(url, offset, end, maxAttempts);
+      if (currentTotal !== undefined && chunk.totalSize !== undefined && chunk.totalSize !== currentTotal) {
+        throw new DownloadError('Video size changed during download — try again', 'network-auth');
+      }
       currentTotal = chunk.totalSize ?? currentTotal;
 
       chunks.push(chunk.bytes as Uint8Array<ArrayBuffer>);
@@ -679,9 +789,11 @@ async function downloadRangeUrl(
   url: string,
   source: ResolvedVideoSource,
   onProgress: (progress: DownloadProgress) => void,
+  mode: DownloadMode,
   overrideSize?: number,
   overrideMime?: string,
 ): Promise<DownloadOutcome> {
+  const maxAttempts = mode === 'force' ? MAX_FORCE_PART_ATTEMPTS : MAX_PART_ATTEMPTS;
   const knownSize = overrideSize ?? source.sizeHint;
   const knownMime = overrideMime ?? source.mimeHint ?? 'video/mp4';
 
@@ -697,13 +809,26 @@ async function downloadRangeUrl(
     }
 
     if (handle) {
-      await streamRangeToDisk(url, handle, null, knownSize, onProgress);
+      await streamRangeToDisk(url, handle, null, knownSize, maxAttempts, onProgress);
       return 'downloaded';
     }
   }
 
   // Probe & fetch first chunk
-  const firstChunk = await fetchChunkWithRetry(url, 0, REQUEST_CHUNK_SIZE - 1);
+  let firstChunk: ChunkResult;
+  try {
+    firstChunk = await fetchChunkWithRetry(url, 0, REQUEST_CHUNK_SIZE - 1, maxAttempts);
+  } catch (err) {
+    const canFallbackToFullGet =
+      mode === 'force' &&
+      err instanceof DownloadError &&
+      /(?:HTTP 405|HTTP 416|HTTP 501|Inconsistent video range|range requests)/i.test(err.message);
+    if (canFallbackToFullGet) {
+      return fetchFullVideoFallback(url, source, onProgress);
+    }
+    throw err;
+  }
+
   const resolvedMime = firstChunk.mimeType || knownMime;
   const resolvedTotal = firstChunk.totalSize ?? knownSize;
   const filename = sanitizeFilename(
@@ -728,12 +853,20 @@ async function downloadRangeUrl(
     }
 
     if (handle) {
-      await streamRangeToDisk(url, handle, firstChunk, resolvedTotal, onProgress);
+      await streamRangeToDisk(url, handle, firstChunk, resolvedTotal, maxAttempts, onProgress);
       return 'downloaded';
     }
   }
 
-  await downloadRangeToBlob(url, firstChunk, resolvedTotal, filename, resolvedMime, onProgress);
+  await downloadRangeToBlob(
+    url,
+    firstChunk,
+    resolvedTotal,
+    filename,
+    resolvedMime,
+    maxAttempts,
+    onProgress,
+  );
   return 'downloaded';
 }
 
@@ -745,7 +878,10 @@ async function downloadBlobUrl(
   let response: BridgeFetchResult;
   try {
     response = await pageFetch(source.url, 'headers');
-  } catch {
+  } catch (err) {
+    console.warn('[TGVD] Blob header probe failed (likely MediaSource or revoked blob):', {
+      message: err instanceof Error ? err.message : String(err),
+    });
     throw new DownloadError(
       'Adaptive/MediaSource stream — use Telegram viewer download',
       'unsupported-format',
@@ -753,6 +889,10 @@ async function downloadBlobUrl(
   }
 
   if (response.status < 200 || response.status >= 300) {
+    console.warn('[TGVD] Blob header probe returned non-OK status:', {
+      status: response.status,
+      contentType: response.contentType,
+    });
     throw new DownloadError('Loaded video blob is unavailable', 'source-unavailable');
   }
 
@@ -770,15 +910,38 @@ async function downloadBlobUrl(
   return 'downloaded';
 }
 
-export async function downloadVideo(
+async function executeDownload(
   source: ResolvedVideoSource,
   onProgress: (progress: DownloadProgress) => void,
+  mode: DownloadMode,
 ): Promise<DownloadOutcome> {
   const { url } = source;
+  const maxAttempts = mode === 'force' ? MAX_FORCE_PART_ATTEMPTS : MAX_PART_ATTEMPTS;
 
   if (url.includes('/hls/')) {
-    const resolved = await resolveHlsBestStream(url);
-    return downloadRangeUrl(resolved.url, source, onProgress, resolved.size, resolved.mimeType);
+    const resolved = await resolveHlsBestStream(url, maxAttempts);
+    return downloadRangeUrl(
+      resolved.url,
+      source,
+      onProgress,
+      mode,
+      resolved.size,
+      resolved.mimeType,
+    );
+  }
+
+  if (url.includes('/hls_quality_file/')) {
+    const idx = url.indexOf('/hls_quality_file/');
+    const appBase = idx >= 0 ? url.slice(0, idx + 1) : url;
+    const resolved = await resolveHlsStreamFromQualityUrl(url, appBase, maxAttempts);
+    return downloadRangeUrl(
+      resolved.url,
+      source,
+      onProgress,
+      mode,
+      resolved.size,
+      resolved.mimeType,
+    );
   }
 
   if (
@@ -787,7 +950,7 @@ export async function downloadVideo(
     url.includes('/hls_stream/') ||
     url.includes('/progressive/')
   ) {
-    return downloadRangeUrl(url, source, onProgress);
+    return downloadRangeUrl(url, source, onProgress, mode);
   }
 
   if (url.startsWith('blob:')) {
@@ -801,5 +964,33 @@ export async function downloadVideo(
     return 'downloaded';
   }
 
+  console.warn('[TGVD] Unsupported video source scheme/path');
   throw new DownloadError('Unsupported video source format', 'unsupported-format');
+}
+
+export async function downloadVideo(
+  source: ResolvedVideoSource,
+  onProgress: (progress: DownloadProgress) => void,
+  options?: DownloadOptions,
+): Promise<DownloadOutcome> {
+  const mode: DownloadMode = options?.mode ?? 'normal';
+
+  try {
+    return await executeDownload(source, onProgress, mode);
+  } catch (err) {
+    // Force Download re-checks the video element once in case Telegram swapped in a fresher URL
+    if (
+      mode === 'force' &&
+      options?.reResolveSource &&
+      err instanceof DownloadError &&
+      (err.code === 'source-unavailable' || err.code === 'unsupported-format')
+    ) {
+      const refreshed = options.reResolveSource();
+      if (refreshed && refreshed.url !== source.url) {
+        console.info('[TGVD] Force Download: retrying with refreshed video source URL');
+        return executeDownload(refreshed, onProgress, mode);
+      }
+    }
+    throw err;
+  }
 }

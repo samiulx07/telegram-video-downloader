@@ -93,15 +93,23 @@ function installBridge(): void {
       return;
     }
 
+const BRIDGE_FETCH_TIMEOUT_MS = 65_000;
+
+    let controller: AbortController | undefined;
+    let timeoutId: number | undefined;
     try {
       const headers: Record<string, string> = {};
       if (typeof data.range === 'string' && data.range) {
         headers.Range = data.range;
       }
 
+      controller = new AbortController();
+      timeoutId = window.setTimeout(() => controller?.abort(), BRIDGE_FETCH_TIMEOUT_MS);
+
       const response = await window.fetch(data.url, {
         credentials: 'same-origin',
         headers,
+        signal: controller.signal,
       });
 
       const contentType = response.headers.get('content-type');
@@ -174,9 +182,18 @@ function installBridge(): void {
         channel: 'TGVD_FETCH_RES',
         requestId: data.requestId,
         ok: false,
-        error: err instanceof Error ? err.message : 'Fetch failed',
+        error:
+          err instanceof DOMException && err.name === 'AbortError'
+            ? 'Video chunk request timed out'
+            : err instanceof Error
+              ? err.message
+              : 'Fetch failed',
         hasSwController,
       });
+    } finally {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
     }
   });
 }

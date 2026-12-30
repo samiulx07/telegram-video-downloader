@@ -31,6 +31,19 @@
   pointer-events: auto;
 }
 
+.tgvd-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tgvd-btn-force {
+  min-width: 26px;
+  height: 26px;
+  padding: 0 5px;
+  background: rgba(0, 0, 0, 0.44);
+}
+
 .tgvd-btn {
   position: relative;
   overflow: hidden;

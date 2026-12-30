@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Check, Download, Loader2, Lock } from 'lucide-react';
-import { inspectTargetProtection, resolveVideoSource } from './detect';
-import { DownloadError, downloadVideo } from './download';
+import { AlertCircle, Check, Download, Loader2, Lock, Zap } from 'lucide-react';
+import {
+  getVideoDiagnostics,
+  inspectTargetProtection,
+  isTargetLoadingMedia,
+  resolveVideoSource,
+  waitForVideoSource,
+} from './detect';
+import { DownloadError, downloadVideo, type DownloadMode } from './download';
 import type { DownloadErrorCode, DownloadProgress, VideoTarget } from './types';
 
 type ButtonState = 'idle' | 'loading' | 'done' | 'error';
@@ -11,7 +17,10 @@ type Props = {
 };
 
 const DONE_RESET_MS = 2000;
-const ERROR_RESET_MS = 4000;
+const ERROR_RESET_MS = 4500;
+const PROTECTED_MSG = 'Protected by Telegram — saving is disabled in this chat';
+const FORCE_PROTECTED_MSG =
+  'This video is protected by Telegram. Force Download cannot override this restriction.';
 
 function stopBubbleEvent(e: React.SyntheticEvent) {
   e.stopPropagation();
@@ -26,6 +35,7 @@ function formatSize(bytes: number): string {
 
 export function DownloadButton({ target }: Props) {
   const [state, setState] = useState<ButtonState>('idle');
+  const [activeMode, setActiveMode] = useState<DownloadMode>('normal');
   const [progress, setProgress] = useState<DownloadProgress>({ loaded: 0 });
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<DownloadErrorCode | null>(null);
@@ -57,7 +67,7 @@ export function DownloadButton({ target }: Props) {
     }, delayMs);
   };
 
-  const handleClick = async (e: React.MouseEvent<HTMLButtonElement>) => {
+  const runDownload = async (mode: DownloadMode, e: React.MouseEvent<HTMLButtonElement>) => {
     e.preventDefault();
     e.stopPropagation();
 
@@ -72,6 +82,7 @@ export function DownloadButton({ target }: Props) {
     const liveStatus = inspectTargetProtection(target);
     if (liveStatus.state === 'stale') {
       console.info('[TGVD] Target element is stale or detached:', {
+        mode,
         code: 'stale' satisfies DownloadErrorCode,
         platform: target.platform,
         variant: target.variant,
@@ -88,6 +99,7 @@ export function DownloadButton({ target }: Props) {
 
     if (liveStatus.state === 'protected') {
       console.info('[TGVD] Download blocked by Telegram content protection:', {
+        mode,
         code: 'protected' satisfies DownloadErrorCode,
         platform: target.platform,
         variant: target.variant,
@@ -96,18 +108,51 @@ export function DownloadButton({ target }: Props) {
       if (mountedRef.current) {
         setState('error');
         setErrorCode('protected');
-        setErrorMsg('Protected by Telegram — saving is disabled in this chat');
+        setErrorMsg(mode === 'force' ? FORCE_PROTECTED_MSG : PROTECTED_MSG);
         scheduleReset(ERROR_RESET_MS);
       }
       return;
     }
 
-    const source = resolveVideoSource(target);
+    let source = resolveVideoSource(target);
+    const shouldWait = mode === 'force' || isTargetLoadingMedia(target);
+    if (!source && shouldWait) {
+      busyRef.current = true;
+      if (mountedRef.current) {
+        setActiveMode(mode);
+        setState('loading');
+        setProgress({ loaded: 0 });
+        setErrorMsg(null);
+        setErrorCode(null);
+      }
+      source = await waitForVideoSource(target, mode === 'force' ? 8000 : 6000, mode === 'force');
+      const postWaitStatus = inspectTargetProtection(target);
+      if (postWaitStatus.state !== 'allowed') {
+        busyRef.current = false;
+        if (mountedRef.current) {
+          setState('error');
+          setErrorCode(postWaitStatus.state);
+          setErrorMsg(
+            postWaitStatus.state === 'protected'
+              ? mode === 'force'
+                ? FORCE_PROTECTED_MSG
+                : PROTECTED_MSG
+              : 'Video element changed — try again',
+          );
+          scheduleReset(ERROR_RESET_MS);
+        }
+        return;
+      }
+    }
+
     if (!source) {
+      busyRef.current = false;
       console.info('[TGVD] Video source not loaded yet:', {
+        mode,
         code: 'source-unavailable' satisfies DownloadErrorCode,
         platform: target.platform,
         variant: target.variant,
+        ...getVideoDiagnostics(target),
       });
       if (mountedRef.current) {
         setState('error');
@@ -120,16 +165,21 @@ export function DownloadButton({ target }: Props) {
 
     const sourceKind = source.url.includes('/hls/')
       ? 'hls'
-      : source.url.includes('/stream/')
-        ? 'stream'
-        : source.url.includes('/progressive/')
-          ? 'progressive'
-          : source.url.includes('/document/')
-            ? 'document'
-            : source.url.startsWith('blob:')
-              ? 'blob'
-              : 'direct';
+      : source.url.includes('/hls_quality_file/')
+        ? 'hls_quality_file'
+        : source.url.includes('/hls_stream/')
+          ? 'hls_stream'
+          : source.url.includes('/stream/')
+            ? 'stream'
+            : source.url.includes('/progressive/')
+              ? 'progressive'
+              : source.url.includes('/document/')
+                ? 'document'
+                : source.url.startsWith('blob:')
+                  ? 'blob'
+                  : 'direct';
     console.info('[TGVD] Starting download:', {
+      mode,
       platform: target.platform,
       variant: target.variant,
       sourceKind,
@@ -139,6 +189,7 @@ export function DownloadButton({ target }: Props) {
 
     busyRef.current = true;
     if (mountedRef.current) {
+      setActiveMode(mode);
       setState('loading');
       setProgress({ loaded: 0, total: source.sizeHint });
       setErrorMsg(null);
@@ -146,10 +197,20 @@ export function DownloadButton({ target }: Props) {
     }
 
     try {
-      const outcome = await downloadVideo(source, ({ loaded, total }) => {
-        if (!mountedRef.current) return;
-        setProgress({ loaded, total });
-      });
+      const outcome = await downloadVideo(
+        source,
+        ({ loaded, total }) => {
+          if (!mountedRef.current) return;
+          setProgress({ loaded, total });
+        },
+        {
+          mode,
+          reResolveSource: () =>
+            inspectTargetProtection(target).state === 'allowed'
+              ? resolveVideoSource(target)
+              : null,
+        },
+      );
 
       if (!mountedRef.current) return;
       if (outcome === 'cancelled') {
@@ -164,6 +225,7 @@ export function DownloadButton({ target }: Props) {
       const code: DownloadErrorCode = err instanceof DownloadError ? err.code : 'network-auth';
       const message = err instanceof DownloadError ? err.message : 'Download failed';
       console.warn('[TGVD] Download failed:', {
+        mode,
         code,
         platform: target.platform,
         variant: target.variant,
@@ -190,27 +252,30 @@ export function DownloadButton({ target }: Props) {
           : null
       : null;
 
-  const loadingLabel =
-    percent !== null ? `${percent}%` : formatSize(progress.loaded);
-
+  const loadingLabel = percent !== null ? `${percent}%` : formatSize(progress.loaded);
   const isProtected = Boolean(target.protected);
+  const modeLabel = activeMode === 'force' ? 'Force downloading' : 'Downloading';
 
-  const title =
+  const primaryTitle =
     state === 'loading'
       ? hasTotal && progress.loaded > 0
-        ? `Downloading ${percent}% (${formatSize(progress.loaded)} / ${formatSize(progress.total!)})`
+        ? `${modeLabel} ${percent}% (${formatSize(progress.loaded)} / ${formatSize(progress.total!)})`
         : hasTotal
-          ? `Downloading 0% (${formatSize(progress.total!)})`
+          ? `${modeLabel} 0% (${formatSize(progress.total!)})`
           : progress.loaded > 0
-            ? `Downloading (${formatSize(progress.loaded)})`
-            : 'Downloading 0%'
+            ? `${modeLabel} (${formatSize(progress.loaded)})`
+            : `${modeLabel} 0%`
       : state === 'done'
         ? 'Download saved'
         : state === 'error'
           ? errorMsg ?? 'Download failed'
           : isProtected
-            ? "Protected by Telegram — saving is disabled in this chat"
+            ? PROTECTED_MSG
             : 'Download video';
+
+  const forceTitle = isProtected
+    ? FORCE_PROTECTED_MSG
+    : 'Force Download (extra retries & fallback methods)';
 
   return (
     <div
@@ -222,37 +287,54 @@ export function DownloadButton({ target }: Props) {
       onDoubleClick={stopBubbleEvent}
       onContextMenu={stopBubbleEvent}
     >
-      <button
-        type="button"
-        className="tgvd-btn"
-        data-state={state}
-        data-error-code={state === 'error' ? errorCode ?? undefined : undefined}
-        data-protected={isProtected ? 'true' : undefined}
-        aria-label={title}
-        aria-busy={state === 'loading'}
-        title={title}
-        onClick={handleClick}
-      >
-        {state === 'loading' && percent !== null && (
-          <span className="tgvd-bar" style={{ width: `${percent}%` }} aria-hidden="true" />
+      <div className="tgvd-actions">
+        {state !== 'loading' && (
+          <button
+            type="button"
+            className="tgvd-btn tgvd-btn-force"
+            data-state="idle"
+            data-protected={isProtected ? 'true' : undefined}
+            aria-label={forceTitle}
+            title={forceTitle}
+            onClick={(e) => void runDownload('force', e)}
+          >
+            <span className="tgvd-content">
+              <Zap size={13} strokeWidth={2.2} />
+            </span>
+          </button>
         )}
-        <span className="tgvd-content">
-          {state === 'loading' && (
-            <>
-              <Loader2 size={14} strokeWidth={2.25} className="tgvd-spin" />
-              <span className="tgvd-percent">{loadingLabel}</span>
-            </>
+        <button
+          type="button"
+          className="tgvd-btn"
+          data-state={state}
+          data-error-code={state === 'error' ? errorCode ?? undefined : undefined}
+          data-protected={isProtected ? 'true' : undefined}
+          aria-label={primaryTitle}
+          aria-busy={state === 'loading'}
+          title={primaryTitle}
+          onClick={(e) => void runDownload('normal', e)}
+        >
+          {state === 'loading' && percent !== null && (
+            <span className="tgvd-bar" style={{ width: `${percent}%` }} aria-hidden="true" />
           )}
-          {state === 'done' && <Check size={15} strokeWidth={2.4} />}
-          {state === 'error' && <AlertCircle size={15} strokeWidth={2.2} />}
-          {state === 'idle' &&
-            (isProtected ? (
-              <Lock size={14} strokeWidth={2.2} />
-            ) : (
-              <Download size={15} strokeWidth={2.2} />
-            ))}
-        </span>
-      </button>
+          <span className="tgvd-content">
+            {state === 'loading' && (
+              <>
+                <Loader2 size={14} strokeWidth={2.25} className="tgvd-spin" />
+                <span className="tgvd-percent">{loadingLabel}</span>
+              </>
+            )}
+            {state === 'done' && <Check size={15} strokeWidth={2.4} />}
+            {state === 'error' && <AlertCircle size={15} strokeWidth={2.2} />}
+            {state === 'idle' &&
+              (isProtected ? (
+                <Lock size={14} strokeWidth={2.2} />
+              ) : (
+                <Download size={15} strokeWidth={2.2} />
+              ))}
+          </span>
+        </button>
+      </div>
       {state === 'error' && errorMsg && (
         <div className="tgvd-tooltip" role="alert">
           {errorMsg}
