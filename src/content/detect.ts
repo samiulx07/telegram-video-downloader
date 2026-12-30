@@ -1,4 +1,9 @@
-import type { Platform, ResolvedVideoSource, VideoTarget } from './types';
+import type {
+  Platform,
+  ResolvedVideoSource,
+  TargetProtectionStatus,
+  VideoTarget,
+} from './types';
 
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|avif|svg)(?:$|[?#])/i;
 
@@ -60,57 +65,87 @@ function hasVisibleSpoiler(el: HTMLElement): boolean {
 }
 
 function getProtectionReasonWebK(el: HTMLElement, isViewer: boolean): string | null {
-  if (el.closest('.no-forwards')) {
-    return 'web-k: .no-forwards ancestor';
-  }
-
   if (isViewer) {
-    const viewer = el.closest<HTMLElement>('.media-viewer-whole') ?? el;
-    if (viewer.classList.contains('no-forwards')) {
+    const viewer = el.classList.contains('media-viewer-whole')
+      ? el
+      : el.closest<HTMLElement>('.media-viewer-whole');
+    // Web K toggles .no-forwards strictly from options.cantDownload on the viewer root;
+    // do not infer protection from hidden toolbar buttons (which may be hidden for unrelated UI states).
+    if (viewer?.classList.contains('no-forwards')) {
       return 'web-k: media-viewer-whole.no-forwards';
     }
+    return null;
+  }
 
-    // Web K hides its own viewer download button when saving is restricted; require all matches hidden to avoid false positives
-    const downloadBtns = Array.from(
-      viewer.querySelectorAll<HTMLElement>(
-        '.media-viewer-buttons .quality-download-options-button-menu, .media-viewer-buttons button[aria-label*="download" i]',
-      ),
-    );
-    if (downloadBtns.length > 0 && downloadBtns.every((btn) => btn.classList.contains('hide'))) {
-      return 'web-k: viewer download controls hidden';
-    }
+  // Scope strictly to the target's own message bubble, never unrelated ancestor containers
+  const bubble = el.closest<HTMLElement>('.bubble');
+  if (bubble?.classList.contains('no-forwards')) {
+    return 'web-k: target .bubble.no-forwards';
   }
 
   return null;
 }
 
 function getProtectionReasonWebA(el: HTMLElement, isViewer: boolean): string | null {
-  if (el.closest('.is-protected')) {
-    return 'web-a: .is-protected ancestor';
-  }
-
   if (isViewer) {
-    const viewer = el.closest<HTMLElement>('#MediaViewer') ?? el;
-    const activeSlide = viewer.querySelector<HTMLElement>('.MediaViewerSlide--active') ?? viewer;
-    if (activeSlide.querySelector('.VideoPlayer .protector, .protector')) {
+    const viewer = el.id === 'MediaViewer' ? el : el.closest<HTMLElement>('#MediaViewer');
+    if (!viewer) return null;
+    // Only inspect the active slide — never fall back to the whole viewer where neighbor slides live
+    const activeSlide = viewer.querySelector<HTMLElement>('.MediaViewerSlide--active');
+    if (!activeSlide) return null;
+    if (activeSlide.classList.contains('is-protected')) {
+      return 'web-a: active viewer slide .is-protected';
+    }
+    if (
+      activeSlide.querySelector(
+        ':scope > .MediaViewerContent .VideoPlayer .protector, .VideoPlayer .protector',
+      )
+    ) {
       return 'web-a: active viewer slide .protector overlay';
     }
     return null;
   }
 
-  if (el.querySelector(':scope > .protector, .video-wrapper > .protector, .protector')) {
-    return 'web-a: media .protector overlay';
+  // Scope strictly to the target's own Message container, never unrelated outer containers
+  const ownMessage = el.closest<HTMLElement>('.Message.message-list-item, .Message');
+  if (ownMessage?.classList.contains('is-protected')) {
+    return 'web-a: target .Message.is-protected';
+  }
+
+  // Scope overlay check strictly to this media element's own wrapper (not nested/sibling elements)
+  if (el.querySelector(':scope > .protector, :scope > .video-wrapper > .protector')) {
+    return 'web-a: target media .protector overlay';
   }
 
   return null;
 }
 
-export function getProtectionReason(target: VideoTarget): string | null {
-  if (!target.keyElement.isConnected) return 'element disconnected';
+export function inspectTargetProtection(target: VideoTarget): TargetProtectionStatus {
+  if (!target.keyElement.isConnected) {
+    return { state: 'stale', reason: 'target element disconnected' };
+  }
+
   const isViewer = target.variant === 'viewer';
-  return target.platform === 'web-k'
-    ? getProtectionReasonWebK(target.keyElement, isViewer)
-    : getProtectionReasonWebA(target.keyElement, isViewer);
+  if (isViewer) {
+    if (target.platform === 'web-k' && !target.keyElement.classList.contains('active')) {
+      return { state: 'stale', reason: 'web-k viewer closed' };
+    }
+    if (target.platform === 'web-a' && !target.keyElement.querySelector('.MediaViewerSlide--active')) {
+      return { state: 'stale', reason: 'web-a viewer has no active slide' };
+    }
+  }
+
+  const reason =
+    target.platform === 'web-k'
+      ? getProtectionReasonWebK(target.keyElement, isViewer)
+      : getProtectionReasonWebA(target.keyElement, isViewer);
+
+  return reason ? { state: 'protected', reason } : { state: 'allowed', reason: null };
+}
+
+export function getProtectionReason(target: VideoTarget): string | null {
+  const status = inspectTargetProtection(target);
+  return status.state === 'protected' ? status.reason : null;
 }
 
 function isProtectedWebK(el: HTMLElement, isViewer: boolean): boolean {
@@ -122,7 +157,7 @@ function isProtectedWebA(el: HTMLElement, isViewer: boolean): boolean {
 }
 
 export function isTargetProtected(target: VideoTarget): boolean {
-  return getProtectionReason(target) !== null;
+  return inspectTargetProtection(target).state === 'protected';
 }
 
 function findActiveViewerVideoWebK(viewer: HTMLElement): HTMLVideoElement | null {
@@ -293,16 +328,15 @@ function findVideoTargetsWebA(): VideoTarget[] {
   // 3. Fullscreen Media Viewer
   const viewer = document.querySelector<HTMLElement>('#MediaViewer');
   if (viewer) {
-    const activePlayer =
-      viewer.querySelector<HTMLElement>('.MediaViewerSlide--active .VideoPlayer') ??
-      viewer.querySelector<HTMLElement>('.VideoPlayer');
+    const activeSlide = viewer.querySelector<HTMLElement>('.MediaViewerSlide--active');
+    const activePlayer = activeSlide?.querySelector<HTMLElement>('.VideoPlayer');
     if (activePlayer?.querySelector('video')) {
       pushTarget({
         keyElement: viewer,
         mountParent: viewer,
         variant: 'viewer',
         platform: 'web-a',
-        protected: isProtectedWebA(viewer, true) || Boolean(activePlayer.querySelector('.protector')),
+        protected: isProtectedWebA(viewer, true),
       });
     }
   }

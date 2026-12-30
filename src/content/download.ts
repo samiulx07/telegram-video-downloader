@@ -1,4 +1,9 @@
-import type { DownloadOutcome, DownloadProgress, ResolvedVideoSource } from './types';
+import type {
+  DownloadErrorCode,
+  DownloadOutcome,
+  DownloadProgress,
+  ResolvedVideoSource,
+} from './types';
 
 // Stream directly to disk for large files to avoid excessive RAM usage.
 const STREAM_TO_DISK_THRESHOLD = 100 * 1024 * 1024; // 100 MB
@@ -150,15 +155,31 @@ function errorForHttpStatus(status: number, hasSwController: boolean): DownloadE
       hasSwController
         ? 'Media worker missed request — play video briefly or reload (F5)'
         : 'Reload Telegram Web (F5) so media streaming activates',
+      'network-auth',
     );
   }
-  return new DownloadError(`Server returned ${status}`);
+  if (status === 401 || status === 403) {
+    return new DownloadError(
+      `Authentication or access error (HTTP ${status}) — refresh Telegram Web`,
+      'network-auth',
+    );
+  }
+  if (status === 404 || status === 410) {
+    return new DownloadError(
+      `Video source unavailable (HTTP ${status}) — play or reopen video`,
+      'source-unavailable',
+    );
+  }
+  return new DownloadError(`Network error (HTTP ${status})`, 'network-auth');
 }
 
 export class DownloadError extends Error {
-  constructor(message: string) {
+  public readonly code: DownloadErrorCode;
+
+  constructor(message: string, code: DownloadErrorCode = 'network-auth') {
     super(message);
     this.name = 'DownloadError';
+    this.code = code;
   }
 }
 
@@ -359,13 +380,16 @@ async function fetchChunkWithRetry(
 
       const contentType = response.contentType;
       if (isDisallowedContentType(contentType)) {
-        throw new DownloadError('Received a preview image instead of video');
+        throw new DownloadError(
+          'Received a non-video response instead of video',
+          'unsupported-format',
+        );
       }
 
       const buffer = response.body instanceof ArrayBuffer ? response.body : new ArrayBuffer(0);
       const bytes = new Uint8Array(buffer);
       if (bytes.byteLength === 0) {
-        throw new DownloadError('Received empty video chunk');
+        throw new DownloadError('Video source returned empty data', 'source-unavailable');
       }
 
       let totalSize: number | undefined;
@@ -373,13 +397,16 @@ async function fetchChunkWithRetry(
         const parsedRange = parseContentRange(response.contentRange);
         if (parsedRange) {
           if (parsedRange.start !== start) {
-            throw new DownloadError('Inconsistent video range received');
+            throw new DownloadError('Inconsistent video range received', 'network-auth');
           }
           totalSize = parsedRange.total;
         }
       } else {
         if (start !== 0) {
-          throw new DownloadError('Media source stopped supporting range requests');
+          throw new DownloadError(
+            'Media source stopped supporting range requests',
+            'network-auth',
+          );
         }
         totalSize = bytes.byteLength;
       }
@@ -395,11 +422,13 @@ async function fetchChunkWithRetry(
       lastError = err;
       if (
         err instanceof DownloadError &&
-        (err.message.includes('preview image') ||
+        (err.code === 'unsupported-format' ||
+          err.code === 'source-unavailable' ||
           err.message.includes('Reload Telegram Web') ||
           err.message.includes('Media worker missed') ||
-          err.message.includes('Server returned 40') ||
-          err.message.includes('Server returned 30'))
+          err.message.includes('Authentication or access error') ||
+          err.message.includes('Network error (HTTP 40') ||
+          err.message.includes('Network error (HTTP 30'))
       ) {
         throw err;
       }
@@ -411,7 +440,7 @@ async function fetchChunkWithRetry(
 
   throw lastError instanceof DownloadError
     ? lastError
-    : new DownloadError('Failed to fetch video data');
+    : new DownloadError('Network error while fetching video data', 'network-auth');
 }
 
 async function resolveHlsBestStream(
@@ -442,7 +471,7 @@ async function resolveHlsBestStream(
   }
 
   if (!bestVariant) {
-    throw new DownloadError('Adaptive stream — use viewer download');
+    throw new DownloadError('Adaptive stream — use viewer download', 'unsupported-format');
   }
 
   const qualityResp = await pageFetch(bestVariant, 'text');
@@ -456,7 +485,7 @@ async function resolveHlsBestStream(
   const relMatch = !absMatch ? /(?:^|["'\s])(hls_stream\/[^\s"'#]+)/.exec(qualityText) : null;
   let streamUrl = absMatch?.[0] ?? (relMatch ? new URL(relMatch[1], appBase).toString() : null);
   if (!streamUrl) {
-    throw new DownloadError('Adaptive stream — use viewer download');
+    throw new DownloadError('Adaptive stream — use viewer download', 'unsupported-format');
   }
 
   try {
@@ -717,16 +746,22 @@ async function downloadBlobUrl(
   try {
     response = await pageFetch(source.url, 'headers');
   } catch {
-    throw new DownloadError('Adaptive stream — use viewer download');
+    throw new DownloadError(
+      'Adaptive/MediaSource stream — use Telegram viewer download',
+      'unsupported-format',
+    );
   }
 
   if (response.status < 200 || response.status >= 300) {
-    throw new DownloadError('Could not read loaded video');
+    throw new DownloadError('Loaded video blob is unavailable', 'source-unavailable');
   }
 
   const contentType = response.contentType?.split(';')[0].trim() || source.mimeHint;
   if (isDisallowedContentType(contentType ?? null)) {
-    throw new DownloadError('Received a preview image instead of video');
+    throw new DownloadError(
+      'Received a non-video response instead of video',
+      'unsupported-format',
+    );
   }
 
   const filename = sanitizeFilename(source.filenameHint, contentType, source.url);
@@ -766,5 +801,5 @@ export async function downloadVideo(
     return 'downloaded';
   }
 
-  throw new DownloadError('Unsupported video source');
+  throw new DownloadError('Unsupported video source format', 'unsupported-format');
 }

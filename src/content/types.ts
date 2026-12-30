@@ -26,4 +26,16 @@ export type DownloadProgress = {
   total?: number;
 };
 
+export type DownloadErrorCode =
+  | 'protected'
+  | 'stale'
+  | 'source-unavailable'
+  | 'unsupported-format'
+  | 'network-auth';
+
+export type TargetProtectionStatus =
+  | { state: 'allowed'; reason: null }
+  | { state: 'protected'; reason: string }
+  | { state: 'stale'; reason: string };
+
 export type DownloadOutcome = 'downloaded' | 'cancelled';

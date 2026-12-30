@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Check, Download, Loader2, Lock } from 'lucide-react';
-import { getProtectionReason, resolveVideoSource } from './detect';
+import { inspectTargetProtection, resolveVideoSource } from './detect';
 import { DownloadError, downloadVideo } from './download';
-import type { DownloadProgress, VideoTarget } from './types';
+import type { DownloadErrorCode, DownloadProgress, VideoTarget } from './types';
 
 type ButtonState = 'idle' | 'loading' | 'done' | 'error';
 
@@ -28,6 +28,7 @@ export function DownloadButton({ target }: Props) {
   const [state, setState] = useState<ButtonState>('idle');
   const [progress, setProgress] = useState<DownloadProgress>({ loaded: 0 });
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<DownloadErrorCode | null>(null);
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
   const timerRef = useRef<number | null>(null);
@@ -51,6 +52,7 @@ export function DownloadButton({ target }: Props) {
         setState('idle');
         setProgress({ loaded: 0 });
         setErrorMsg(null);
+        setErrorCode(null);
       }
     }, delayMs);
   };
@@ -66,16 +68,35 @@ export function DownloadButton({ target }: Props) {
       timerRef.current = null;
     }
 
-    const protectionReason = getProtectionReason(target);
-    if (target.protected || protectionReason) {
-      console.info('[TGVD] Download blocked by Telegram content protection:', {
+    // Always re-evaluate live DOM protection state on click — never trust the mount-time snapshot
+    const liveStatus = inspectTargetProtection(target);
+    if (liveStatus.state === 'stale') {
+      console.info('[TGVD] Target element is stale or detached:', {
+        code: 'stale' satisfies DownloadErrorCode,
         platform: target.platform,
         variant: target.variant,
-        reason: protectionReason ?? 'flagged on target',
+        reason: liveStatus.reason,
       });
       if (mountedRef.current) {
         setState('error');
-        setErrorMsg("Protected by Telegram — saving is disabled in this chat");
+        setErrorCode('stale');
+        setErrorMsg('Video element changed — try again');
+        scheduleReset(ERROR_RESET_MS);
+      }
+      return;
+    }
+
+    if (liveStatus.state === 'protected') {
+      console.info('[TGVD] Download blocked by Telegram content protection:', {
+        code: 'protected' satisfies DownloadErrorCode,
+        platform: target.platform,
+        variant: target.variant,
+        reason: liveStatus.reason,
+      });
+      if (mountedRef.current) {
+        setState('error');
+        setErrorCode('protected');
+        setErrorMsg('Protected by Telegram — saving is disabled in this chat');
         scheduleReset(ERROR_RESET_MS);
       }
       return;
@@ -83,13 +104,15 @@ export function DownloadButton({ target }: Props) {
 
     const source = resolveVideoSource(target);
     if (!source) {
-      console.info('[TGVD] No loaded <video> source yet:', {
+      console.info('[TGVD] Video source not loaded yet:', {
+        code: 'source-unavailable' satisfies DownloadErrorCode,
         platform: target.platform,
         variant: target.variant,
       });
       if (mountedRef.current) {
         setState('error');
-        setErrorMsg('Play or open video first');
+        setErrorCode('source-unavailable');
+        setErrorMsg('Video source not loaded yet — play or open video first');
         scheduleReset(ERROR_RESET_MS);
       }
       return;
@@ -119,6 +142,7 @@ export function DownloadButton({ target }: Props) {
       setState('loading');
       setProgress({ loaded: 0, total: source.sizeHint });
       setErrorMsg(null);
+      setErrorCode(null);
     }
 
     try {
@@ -137,14 +161,17 @@ export function DownloadButton({ target }: Props) {
         scheduleReset(DONE_RESET_MS);
       }
     } catch (err) {
+      const code: DownloadErrorCode = err instanceof DownloadError ? err.code : 'network-auth';
       const message = err instanceof DownloadError ? err.message : 'Download failed';
       console.warn('[TGVD] Download failed:', {
+        code,
         platform: target.platform,
         variant: target.variant,
         message,
       });
       if (!mountedRef.current) return;
       setState('error');
+      setErrorCode(code);
       setProgress({ loaded: 0 });
       setErrorMsg(message);
       scheduleReset(ERROR_RESET_MS);
@@ -199,6 +226,7 @@ export function DownloadButton({ target }: Props) {
         type="button"
         className="tgvd-btn"
         data-state={state}
+        data-error-code={state === 'error' ? errorCode ?? undefined : undefined}
         data-protected={isProtected ? 'true' : undefined}
         aria-label={title}
         aria-busy={state === 'loading'}
