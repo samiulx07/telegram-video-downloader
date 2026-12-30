@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Check, Download, Loader2, Lock } from 'lucide-react';
-import { isTargetProtected, resolveVideoSource } from './detect';
+import { getProtectionReason, resolveVideoSource } from './detect';
 import { DownloadError, downloadVideo } from './download';
 import type { DownloadProgress, VideoTarget } from './types';
 
@@ -66,7 +66,13 @@ export function DownloadButton({ target }: Props) {
       timerRef.current = null;
     }
 
-    if (target.protected || isTargetProtected(target)) {
+    const protectionReason = getProtectionReason(target);
+    if (target.protected || protectionReason) {
+      console.info('[TGVD] Download blocked by Telegram content protection:', {
+        platform: target.platform,
+        variant: target.variant,
+        reason: protectionReason ?? 'flagged on target',
+      });
       if (mountedRef.current) {
         setState('error');
         setErrorMsg("Protected by Telegram — saving is disabled in this chat");
@@ -77,6 +83,10 @@ export function DownloadButton({ target }: Props) {
 
     const source = resolveVideoSource(target);
     if (!source) {
+      console.info('[TGVD] No loaded <video> source yet:', {
+        platform: target.platform,
+        variant: target.variant,
+      });
       if (mountedRef.current) {
         setState('error');
         setErrorMsg('Play or open video first');
@@ -84,6 +94,25 @@ export function DownloadButton({ target }: Props) {
       }
       return;
     }
+
+    const sourceKind = source.url.includes('/hls/')
+      ? 'hls'
+      : source.url.includes('/stream/')
+        ? 'stream'
+        : source.url.includes('/progressive/')
+          ? 'progressive'
+          : source.url.includes('/document/')
+            ? 'document'
+            : source.url.startsWith('blob:')
+              ? 'blob'
+              : 'direct';
+    console.info('[TGVD] Starting download:', {
+      platform: target.platform,
+      variant: target.variant,
+      sourceKind,
+      hasFilenameHint: Boolean(source.filenameHint),
+      sizeHint: source.sizeHint ?? null,
+    });
 
     busyRef.current = true;
     if (mountedRef.current) {
@@ -108,8 +137,13 @@ export function DownloadButton({ target }: Props) {
         scheduleReset(DONE_RESET_MS);
       }
     } catch (err) {
-      if (!mountedRef.current) return;
       const message = err instanceof DownloadError ? err.message : 'Download failed';
+      console.warn('[TGVD] Download failed:', {
+        platform: target.platform,
+        variant: target.variant,
+        message,
+      });
+      if (!mountedRef.current) return;
       setState('error');
       setProgress({ loaded: 0 });
       setErrorMsg(message);

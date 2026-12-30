@@ -348,6 +348,12 @@ async function fetchChunkWithRetry(
       const response = await pageFetch(url, 'arrayBuffer', `bytes=${start}-${end}`);
 
       if ((response.status < 200 || response.status >= 300) && response.status !== 206) {
+        console.warn('[TGVD] Non-OK video chunk response:', {
+          status: response.status,
+          contentType: response.contentType,
+          hasSwController: response.hasSwController,
+          range: `bytes=${start}-${end}`,
+        });
         throw errorForHttpStatus(response.status, response.hasSwController);
       }
 

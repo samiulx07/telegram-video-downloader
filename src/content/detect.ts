@@ -59,50 +59,70 @@ function hasVisibleSpoiler(el: HTMLElement): boolean {
   return spoiler !== null && isElementVisible(spoiler);
 }
 
-function isProtectedWebK(el: HTMLElement, isViewer: boolean): boolean {
-  if (el.closest('.no-forwards')) return true;
+function getProtectionReasonWebK(el: HTMLElement, isViewer: boolean): string | null {
+  if (el.closest('.no-forwards')) {
+    return 'web-k: .no-forwards ancestor';
+  }
 
   if (isViewer) {
     const viewer = el.closest<HTMLElement>('.media-viewer-whole') ?? el;
-    if (viewer.classList.contains('no-forwards')) return true;
+    if (viewer.classList.contains('no-forwards')) {
+      return 'web-k: media-viewer-whole.no-forwards';
+    }
 
-    // Web K hides its own viewer download button when saving is restricted
-    const viewerDownloadBtn = viewer.querySelector<HTMLElement>(
-      '.media-viewer-buttons .quality-download-options-button-menu, .media-viewer-buttons button[aria-label*="download" i]',
+    // Web K hides its own viewer download button when saving is restricted; require all matches hidden to avoid false positives
+    const downloadBtns = Array.from(
+      viewer.querySelectorAll<HTMLElement>(
+        '.media-viewer-buttons .quality-download-options-button-menu, .media-viewer-buttons button[aria-label*="download" i]',
+      ),
     );
-    if (viewerDownloadBtn?.classList.contains('hide')) {
-      return true;
+    if (downloadBtns.length > 0 && downloadBtns.every((btn) => btn.classList.contains('hide'))) {
+      return 'web-k: viewer download controls hidden';
     }
   }
 
-  return false;
+  return null;
 }
 
-function isProtectedWebA(el: HTMLElement, isViewer: boolean): boolean {
-  if (el.closest('.is-protected')) return true;
+function getProtectionReasonWebA(el: HTMLElement, isViewer: boolean): string | null {
+  if (el.closest('.is-protected')) {
+    return 'web-a: .is-protected ancestor';
+  }
 
   if (isViewer) {
     const viewer = el.closest<HTMLElement>('#MediaViewer') ?? el;
     const activeSlide = viewer.querySelector<HTMLElement>('.MediaViewerSlide--active') ?? viewer;
     if (activeSlide.querySelector('.VideoPlayer .protector, .protector')) {
-      return true;
+      return 'web-a: active viewer slide .protector overlay';
     }
-    return false;
+    return null;
   }
 
   if (el.querySelector(':scope > .protector, .video-wrapper > .protector, .protector')) {
-    return true;
+    return 'web-a: media .protector overlay';
   }
 
-  return false;
+  return null;
+}
+
+export function getProtectionReason(target: VideoTarget): string | null {
+  if (!target.keyElement.isConnected) return 'element disconnected';
+  const isViewer = target.variant === 'viewer';
+  return target.platform === 'web-k'
+    ? getProtectionReasonWebK(target.keyElement, isViewer)
+    : getProtectionReasonWebA(target.keyElement, isViewer);
+}
+
+function isProtectedWebK(el: HTMLElement, isViewer: boolean): boolean {
+  return getProtectionReasonWebK(el, isViewer) !== null;
+}
+
+function isProtectedWebA(el: HTMLElement, isViewer: boolean): boolean {
+  return getProtectionReasonWebA(el, isViewer) !== null;
 }
 
 export function isTargetProtected(target: VideoTarget): boolean {
-  if (!target.keyElement.isConnected) return true;
-  const isViewer = target.variant === 'viewer';
-  return target.platform === 'web-k'
-    ? isProtectedWebK(target.keyElement, isViewer)
-    : isProtectedWebA(target.keyElement, isViewer);
+  return getProtectionReason(target) !== null;
 }
 
 function findActiveViewerVideoWebK(viewer: HTMLElement): HTMLVideoElement | null {
