@@ -1,0 +1,25 @@
+{
+  "name": "telegram-video-downloader",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Minimal Chrome extension (Manifest V3) that adds a Download button to accessible video messages in Telegram Web.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build && vite build --config vite.bg.config.ts && vite build --config vite.bridge.config.ts",
+    "dev": "vite build --watch"
+  },
+  "dependencies": {
+    "lucide-react": "^0.469.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}
