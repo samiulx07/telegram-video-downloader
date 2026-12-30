@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Check, Download, Loader2 } from 'lucide-react';
+import { AlertCircle, Check, Download, Loader2, Lock } from 'lucide-react';
 import { isTargetProtected, resolveVideoSource } from './detect';
 import { DownloadError, downloadVideo } from './download';
 import type { DownloadProgress, VideoTarget } from './types';
@@ -66,10 +66,10 @@ export function DownloadButton({ target }: Props) {
       timerRef.current = null;
     }
 
-    if (isTargetProtected(target)) {
+    if (target.protected || isTargetProtected(target)) {
       if (mountedRef.current) {
         setState('error');
-        setErrorMsg('Protected video cannot be downloaded');
+        setErrorMsg("Protected by Telegram — saving is disabled in this chat");
         scheduleReset(ERROR_RESET_MS);
       }
       return;
@@ -132,6 +132,8 @@ export function DownloadButton({ target }: Props) {
   const loadingLabel =
     percent !== null ? `${percent}%` : formatSize(progress.loaded);
 
+  const isProtected = Boolean(target.protected);
+
   const title =
     state === 'loading'
       ? hasTotal && progress.loaded > 0
@@ -145,7 +147,9 @@ export function DownloadButton({ target }: Props) {
         ? 'Download saved'
         : state === 'error'
           ? errorMsg ?? 'Download failed'
-          : 'Download video';
+          : isProtected
+            ? "Protected by Telegram — saving is disabled in this chat"
+            : 'Download video';
 
   return (
     <div
@@ -161,6 +165,7 @@ export function DownloadButton({ target }: Props) {
         type="button"
         className="tgvd-btn"
         data-state={state}
+        data-protected={isProtected ? 'true' : undefined}
         aria-label={title}
         aria-busy={state === 'loading'}
         title={title}
@@ -178,7 +183,12 @@ export function DownloadButton({ target }: Props) {
           )}
           {state === 'done' && <Check size={15} strokeWidth={2.4} />}
           {state === 'error' && <AlertCircle size={15} strokeWidth={2.2} />}
-          {state === 'idle' && <Download size={15} strokeWidth={2.2} />}
+          {state === 'idle' &&
+            (isProtected ? (
+              <Lock size={14} strokeWidth={2.2} />
+            ) : (
+              <Download size={15} strokeWidth={2.2} />
+            ))}
         </span>
       </button>
       {state === 'error' && errorMsg && (

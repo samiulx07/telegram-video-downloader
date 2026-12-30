@@ -1,7 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import buttonStyles from './button.css?inline';
-import { detectPlatform, findVideoTargets, isTargetProtected } from './detect';
+import { detectPlatform, findVideoTargets } from './detect';
 import { DownloadButton } from './DownloadButton';
 import type { VideoTarget } from './types';
 
@@ -83,14 +83,16 @@ function scan(): void {
   if (!platform) return;
 
   const targets = findVideoTargets(platform);
-  const activeKeys = new Set(targets.map((t) => t.keyElement));
+  const targetMap = new Map(targets.map((t) => [t.keyElement, t]));
 
   for (const [keyEl, entry] of Array.from(mounted.entries())) {
+    const latest = targetMap.get(keyEl);
+    const protectionChanged = latest !== undefined && Boolean(latest.protected) !== Boolean(entry.target.protected);
     const stale =
       !keyEl.isConnected ||
       !entry.host.isConnected ||
-      !activeKeys.has(keyEl) ||
-      isTargetProtected(entry.target);
+      !latest ||
+      protectionChanged;
     if (stale) {
       unmountEntry(keyEl);
     }

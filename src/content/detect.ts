@@ -106,6 +106,19 @@ export function isTargetProtected(target: VideoTarget): boolean {
 }
 
 function findActiveViewerVideoWebK(viewer: HTMLElement): HTMLVideoElement | null {
+  const moversRoot = viewer.querySelector<HTMLElement>('.media-viewer-movers');
+  if (moversRoot) {
+    // Prefer the settled active slide wrapper, avoiding outgoing slides still marked .moving
+    for (const slide of Array.from(moversRoot.querySelectorAll<HTMLElement>('.media-viewer-mover-wrapper.is-open'))) {
+      if (!slide.querySelector('.media-viewer-mover.moving')) {
+        const video = slide.querySelector<HTMLVideoElement>('video');
+        if (video) return video;
+      }
+    }
+    const staticMoverVideo = moversRoot.querySelector<HTMLVideoElement>('.media-viewer-mover:not(.moving) video');
+    if (staticMoverVideo) return staticMoverVideo;
+  }
+
   const movers = Array.from(viewer.querySelectorAll<HTMLElement>('.media-viewer-mover'));
   // Non-ready neighbor slides use visibility: hidden in Web K
   const visibleMovers = movers.filter((mover) => mover.style.visibility !== 'hidden');
@@ -113,7 +126,7 @@ function findActiveViewerVideoWebK(viewer: HTMLElement): HTMLVideoElement | null
     const video = visibleMovers[i].querySelector<HTMLVideoElement>('video');
     if (video) return video;
   }
-  return viewer.querySelector<HTMLVideoElement>('video');
+  return viewer.querySelector<HTMLVideoElement>('.media-viewer-aspecter video, video');
 }
 
 function findVideoTargetsWebK(): VideoTarget[] {
@@ -140,13 +153,13 @@ function findVideoTargetsWebK(): VideoTarget[] {
     if (!isVideoBubble && !hasVideoTag && !hasVideoBadge) continue;
     if (isGifContainerWebK(el)) continue;
     if (hasVisibleSpoiler(el)) continue;
-    if (isProtectedWebK(el, false)) continue;
 
     pushTarget({
       keyElement: el,
       mountParent: el,
       variant: 'video',
       platform: 'web-k',
+      protected: isProtectedWebK(el, false),
     });
   }
 
@@ -160,13 +173,13 @@ function findVideoTargetsWebK(): VideoTarget[] {
     if (!isVideoItem) continue;
     if (isGifContainerWebK(el)) continue;
     if (hasVisibleSpoiler(el)) continue;
-    if (isProtectedWebK(el, false)) continue;
 
     pushTarget({
       keyElement: el,
       mountParent: el,
       variant: 'video',
       platform: 'web-k',
+      protected: isProtectedWebK(el, false),
     });
   }
 
@@ -175,7 +188,6 @@ function findVideoTargetsWebK(): VideoTarget[] {
   for (const el of roundVideos) {
     if (el.closest('.avatar, .is-paid')) continue;
     if (hasVisibleSpoiler(el)) continue;
-    if (isProtectedWebK(el, false)) continue;
 
     // Mount outside the circular overflow-hidden mask so the button isn't clipped
     const mountParent = el.closest<HTMLElement>('.attachment, .bubble-content') ?? el.parentElement ?? el;
@@ -184,12 +196,13 @@ function findVideoTargetsWebK(): VideoTarget[] {
       mountParent,
       variant: 'round',
       platform: 'web-k',
+      protected: isProtectedWebK(el, false),
     });
   }
 
   // 4. Fullscreen Media Viewer
   const viewer = document.querySelector<HTMLElement>('.media-viewer-whole.active');
-  if (viewer && !isProtectedWebK(viewer, true)) {
+  if (viewer) {
     const activeVideo = findActiveViewerVideoWebK(viewer);
     if (activeVideo && !activeVideo.closest('.media-gif-wrapper')) {
       pushTarget({
@@ -197,6 +210,7 @@ function findVideoTargetsWebK(): VideoTarget[] {
         mountParent: viewer,
         variant: 'viewer',
         platform: 'web-k',
+        protected: isProtectedWebK(viewer, true),
       });
     }
   }
@@ -230,13 +244,13 @@ function findVideoTargetsWebA(): VideoTarget[] {
     }
     if (isGifContainerWebA(el)) continue;
     if (hasVisibleSpoiler(el)) continue;
-    if (isProtectedWebA(el, false)) continue;
 
     pushTarget({
       keyElement: el,
       mountParent: el,
       variant: 'video',
       platform: 'web-a',
+      protected: isProtectedWebA(el, false),
     });
   }
 
@@ -245,7 +259,6 @@ function findVideoTargetsWebA(): VideoTarget[] {
   for (const el of roundVideos) {
     if (el.closest('.Avatar, .avatar')) continue;
     if (hasVisibleSpoiler(el)) continue;
-    if (isProtectedWebA(el, false)) continue;
 
     const mountParent = el.parentElement ?? el;
     pushTarget({
@@ -253,21 +266,23 @@ function findVideoTargetsWebA(): VideoTarget[] {
       mountParent,
       variant: 'round',
       platform: 'web-a',
+      protected: isProtectedWebA(el, false),
     });
   }
 
   // 3. Fullscreen Media Viewer
   const viewer = document.querySelector<HTMLElement>('#MediaViewer');
-  if (viewer && !isProtectedWebA(viewer, true)) {
+  if (viewer) {
     const activePlayer =
       viewer.querySelector<HTMLElement>('.MediaViewerSlide--active .VideoPlayer') ??
       viewer.querySelector<HTMLElement>('.VideoPlayer');
-    if (activePlayer?.querySelector('video') && !activePlayer.querySelector('.protector')) {
+    if (activePlayer?.querySelector('video')) {
       pushTarget({
         keyElement: viewer,
         mountParent: viewer,
         variant: 'viewer',
         platform: 'web-a',
+        protected: isProtectedWebA(viewer, true) || Boolean(activePlayer.querySelector('.protector')),
       });
     }
   }

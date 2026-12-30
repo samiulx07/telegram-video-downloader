@@ -292,18 +292,32 @@ function sanitizeFilename(raw: string | undefined, mimeType: string | undefined,
   return trimFilenamePreservingExt(cleaned);
 }
 
-function parseContentRangeTotal(header: string | null): number | undefined {
+type ParsedContentRange = {
+  start: number;
+  end: number;
+  total?: number;
+};
+
+function parseContentRange(header: string | null): ParsedContentRange | undefined {
   if (!header) return undefined;
-  const match = /bytes\s+\d+-\d+\/(\d+|\*)/i.exec(header);
-  if (!match || match[1] === '*') return undefined;
-  const total = Number(match[1]);
-  return Number.isFinite(total) && total > 0 ? total : undefined;
+  const match = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(header);
+  if (!match) return undefined;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) {
+    return undefined;
+  }
+  if (match[3] === '*') {
+    return { start, end };
+  }
+  const total = Number(match[3]);
+  return Number.isSafeInteger(total) && total > end ? { start, end, total } : undefined;
 }
 
 function isDisallowedContentType(contentType: string | null): boolean {
   if (!contentType) return false;
   const normalized = contentType.split(';')[0].trim().toLowerCase();
-  return normalized.startsWith('image/') || normalized === 'text/html';
+  return normalized.startsWith('image/') || normalized === 'text/html' || normalized === 'application/json';
 }
 
 function sleep(ms: number): Promise<void> {
@@ -348,9 +362,21 @@ async function fetchChunkWithRetry(
         throw new DownloadError('Received empty video chunk');
       }
 
-      const totalSize =
-        parseContentRangeTotal(response.contentRange) ??
-        (response.status === 200 ? bytes.byteLength : undefined);
+      let totalSize: number | undefined;
+      if (response.status === 206) {
+        const parsedRange = parseContentRange(response.contentRange);
+        if (parsedRange) {
+          if (parsedRange.start !== start) {
+            throw new DownloadError('Inconsistent video range received');
+          }
+          totalSize = parsedRange.total;
+        }
+      } else {
+        if (start !== 0) {
+          throw new DownloadError('Media source stopped supporting range requests');
+        }
+        totalSize = bytes.byteLength;
+      }
 
       return {
         bytes,

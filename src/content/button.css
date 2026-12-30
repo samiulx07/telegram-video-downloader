@@ -110,6 +110,12 @@
   border-color: rgba(255, 255, 255, 0.28);
 }
 
+.tgvd-btn[data-protected='true'][data-state='idle'] {
+  background: rgba(15, 23, 42, 0.48);
+  border-color: rgba(255, 255, 255, 0.14);
+  opacity: 0.78;
+}
+
 .tgvd-btn svg {
   display: block;
   flex-shrink: 0;

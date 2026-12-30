@@ -9,6 +9,8 @@ export type VideoTarget = {
   mountParent: HTMLElement;
   variant: VideoVariant;
   platform: Platform;
+  /** True when Telegram marks this video/chat as protected (no-forwards / is-protected). */
+  protected?: boolean;
 };
 
 export type ResolvedVideoSource = {
